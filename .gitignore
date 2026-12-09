@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+!android/app/google-services.json
+!firebase-android-config.json
+.lenzo_email_otp_store.json
+lenzo_party_live_*_source.zip
+

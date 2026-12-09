@@ -1,0 +1,1 @@
+import{d as e}from"./vendor-capacitor-BgMMDUd9.js";var t=e(`NativeGoogleAuth`);export{t};

@@ -1,0 +1,881 @@
+import { liveAndRoomService } from '../services/liveAndRoomService';
+import {
+  FirestoreLiveViewerDoc,
+  subscribeFirestoreLiveViewerDoc,
+  subscribeFirestoreLiveViewers,
+  writeFirestoreLiveHostSignal,
+  writeFirestoreLiveViewerSignal,
+} from '../services/firestoreRealtimeService';
+import { UserProfile } from '../types';
+import { apiFetch } from './apiConfig';
+
+export type WebRtcConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected'
+  | 'failed';
+
+// Default STUN + OpenRelay TURN (UDP + TCP + TLS 443) for 4G/5G symmetric carrier NAT traversal
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:openrelay.metered.ca:80' },
+  {
+    urls: [
+      'turn:openrelay.metered.ca:80',
+      'turn:openrelay.metered.ca:80?transport=tcp',
+      'turn:openrelay.metered.ca:443',
+      'turn:openrelay.metered.ca:443?transport=tcp',
+      'turns:openrelay.metered.ca:443?transport=tcp',
+    ],
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+];
+
+interface LiveViewerCallbacks {
+  onRemoteStream: (stream: MediaStream) => void;
+  onStatusChange?: (status: WebRtcConnectionStatus) => void;
+  onAutoplayBlocked?: () => void;
+}
+
+function makeSessionId(prefix = 'rtc'): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function iceKey(c: RTCIceCandidateInit): string {
+  return `${c.candidate || ''}|${c.sdpMid || ''}|${c.sdpMLineIndex ?? ''}`;
+}
+
+/**
+ * Dual-Transport Real-Time WebRTC Media Engine:
+ * - Primary signaling over Lenzo WebSocket (/ws)
+ * - Automatic parallel failover over Cloud Firestore subcollections
+ *   (works 24/7 even if the Railway HTTP/WS backend is down/502)
+ * - Full STUN + TURN relay configuration for real mobile 4G/5G CGNAT devices
+ */
+class WebRtcMediaService {
+  // Cached ICE configuration (refreshed from /api/rtc/ice-servers when available)
+  private cachedIceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
+  private iceFetchAttempted = false;
+
+  // --- LIVE STREAM STATE ---
+  private liveMode: 'idle' | 'host' | 'viewer' = 'idle';
+  private liveStreamId: string | null = null;
+  private liveUserId: string | null = null;
+  private liveHostUserId: string | null = null;
+  private liveViewerUser: UserProfile | null = null;
+  private liveLocalStream: MediaStream | null = null;
+  private liveHostPeers = new Map<string, RTCPeerConnection>();
+  private liveHostPendingIce = new Map<string, RTCIceCandidateInit[]>();
+  private liveHostSeenViewerIce = new Map<string, Set<string>>();
+  private liveHostOutboundIce = new Map<string, RTCIceCandidateInit[]>();
+  private liveHostIceFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private liveHostAnsweredSessions = new Map<string, string>();
+  private liveHostOfferedSessions = new Map<string, string>();
+  private liveWaitingViewers = new Set<string>();
+
+  private liveViewerPc: RTCPeerConnection | null = null;
+  private liveViewerPendingIce: RTCIceCandidateInit[] = [];
+  private liveViewerSeenHostIce = new Set<string>();
+  private liveViewerOutboundIce: RTCIceCandidateInit[] = [];
+  private liveViewerIceFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private liveViewerSessionId: string = '';
+  private liveViewerHandledOfferSession: string = '';
+  private liveViewerRemoteStream: MediaStream | null = null;
+  private liveViewerCallbacks: LiveViewerCallbacks | null = null;
+  private liveViewerRetryTimer: ReturnType<typeof setInterval> | null = null;
+  private liveViewerRetryCount = 0;
+  private liveStartedAt = 0;
+  private liveViewerLastOfferAt = 0;
+
+  private liveUnsubscribeWs: (() => void) | null = null;
+  private liveUnsubscribeFs: (() => void) | null = null;
+
+  private getRtcConfig(): RTCConfiguration {
+    return {
+      iceServers: this.cachedIceServers,
+      iceCandidatePoolSize: 8,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    };
+  }
+
+  private async refreshIceServers(): Promise<void> {
+    if (this.iceFetchAttempted) return;
+    this.iceFetchAttempted = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await apiFetch('/api/rtc/ice-servers', { signal: controller.signal });
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const data = await res.json();
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          this.cachedIceServers = data.iceServers;
+        }
+      }
+    } catch {
+      // Keep default STUN + OpenRelay TURN servers
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  private hasLiveMediaTracks(stream: MediaStream | null): boolean {
+    if (!stream) return false;
+    return stream.getTracks().some((t) => t.readyState === 'live');
+  }
+
+  // ============================================================================
+  // 1. LIVE STREAMING: HOST PUBLISHER (1-to-Many over WS + Firestore Failover)
+  // ============================================================================
+
+  public isLiveHostActive(streamId?: string): boolean {
+    if (this.liveMode !== 'host') return false;
+    return streamId ? this.liveStreamId === streamId : Boolean(this.liveStreamId);
+  }
+
+  public isLiveViewerActive(streamId?: string): boolean {
+    if (this.liveMode !== 'viewer') return false;
+    return streamId ? this.liveStreamId === streamId : Boolean(this.liveStreamId);
+  }
+
+  public startLiveHost(streamId: string, hostUserId: string, localStream: MediaStream | null) {
+    this.stopLive();
+    if (typeof RTCPeerConnection === 'undefined') return;
+
+    void this.refreshIceServers();
+
+    this.liveMode = 'host';
+    this.liveStreamId = streamId;
+    this.liveUserId = hostUserId;
+    this.liveHostUserId = hostUserId;
+    this.liveLocalStream = localStream;
+    this.liveStartedAt = Date.now();
+
+    // 1. WebSocket signaling listener
+    this.liveUnsubscribeWs = liveAndRoomService.addEventListener((event, payload) => {
+      if (this.liveMode !== 'host' || !payload || payload.streamId !== this.liveStreamId) return;
+      const fromUserId = String(payload.fromUserId || '');
+      if (!fromUserId || fromUserId === this.liveUserId) return;
+
+      if (event === 'webrtc:viewer_ready') {
+        const sessionId = String(payload.sessionId || makeSessionId('ws'));
+        void this.handleViewerReadyOnHost(fromUserId, sessionId);
+      } else if (event === 'webrtc:answer' && payload.sdp) {
+        void this.handleLiveHostAnswer(fromUserId, payload.sdp, payload.sessionId);
+      } else if (event === 'webrtc:ice' && payload.candidate) {
+        void this.handleLiveHostIce(fromUserId, payload.candidate);
+      } else if (event === 'webrtc:peer_left') {
+        this.liveWaitingViewers.delete(fromUserId);
+        this.closeLiveHostPeer(fromUserId);
+      }
+    });
+
+    // 2. Cloud Firestore failover signaling listener (monitors live_streams/{streamId}/viewers/*)
+    this.liveUnsubscribeFs = subscribeFirestoreLiveViewers(streamId, (_viewers, rawDocs) => {
+      if (this.liveMode !== 'host' || this.liveStreamId !== streamId) return;
+
+      const activeIds = new Set<string>();
+      rawDocs.forEach((vDoc: FirestoreLiveViewerDoc, docId: string) => {
+        const viewerId = String(vDoc.userId || docId);
+        if (!viewerId || viewerId === this.liveUserId || vDoc.isHost) return;
+        activeIds.add(viewerId);
+
+        const reqSession = vDoc.rtcSessionId || '';
+        const offeredSession = this.liveHostOfferedSessions.get(viewerId) || '';
+        const existingPc = this.liveHostPeers.get(viewerId);
+        const existingHealthy = Boolean(
+          existingPc &&
+            (existingPc.connectionState === 'connected' ||
+              existingPc.iceConnectionState === 'connected' ||
+              existingPc.iceConnectionState === 'completed')
+        );
+
+        // New viewer ready request or viewer explicitly refreshed session (never disturb healthy connected peer)
+        if (reqSession && reqSession !== offeredSession && !existingHealthy) {
+          void this.handleViewerReadyOnHost(viewerId, reqSession);
+        } else if (!reqSession && !existingPc && !this.liveWaitingViewers.has(viewerId)) {
+          // Viewer joined Firestore viewers subcollection even before writing rtcSessionId
+          void this.handleViewerReadyOnHost(viewerId, makeSessionId('fs_auto'));
+        }
+
+        // Apply viewer's SDP answer ONLY if it matches our active offered session
+        const activeOffered = this.liveHostOfferedSessions.get(viewerId);
+        if (
+          vDoc.rtcAnswer &&
+          vDoc.rtcAnswer.sdp &&
+          activeOffered &&
+          (!vDoc.rtcAnswerSessionId || vDoc.rtcAnswerSessionId === activeOffered)
+        ) {
+          const ansKey = vDoc.rtcAnswerSessionId || activeOffered;
+          if (this.liveHostAnsweredSessions.get(viewerId) !== ansKey) {
+            void this.handleLiveHostAnswer(viewerId, vDoc.rtcAnswer, ansKey);
+          }
+        }
+
+        // Apply viewer ICE candidates from Firestore
+        if (Array.isArray(vDoc.rtcViewerIce) && vDoc.rtcViewerIce.length > 0) {
+          for (const cand of vDoc.rtcViewerIce) {
+            void this.handleLiveHostIce(viewerId, cand);
+          }
+        }
+      });
+
+      // Clean up disconnected peers whose Firestore viewer doc disappeared only if PC is closed/failed
+      Array.from(this.liveHostPeers.keys()).forEach((peerId) => {
+        const pc = this.liveHostPeers.get(peerId);
+        if (!activeIds.has(peerId) && pc && (pc.connectionState === 'disconnected' || pc.connectionState === 'failed')) {
+          this.closeLiveHostPeer(peerId);
+        }
+      });
+    });
+
+    // Broadcast host_ready over WebSocket
+    liveAndRoomService.sendSignal({
+      signalType: 'webrtc:host_ready',
+      fromUserId: hostUserId,
+      streamId,
+      payload: { hasStream: this.hasLiveMediaTracks(localStream) },
+    });
+  }
+
+  private async handleViewerReadyOnHost(viewerId: string, sessionId: string) {
+    if (this.liveMode !== 'host' || !viewerId || viewerId === this.liveUserId) return;
+
+    // Do NOT send an empty/black fake transceiver while Host camera/mic is still initializing!
+    if (!this.hasLiveMediaTracks(this.liveLocalStream)) {
+      this.liveWaitingViewers.add(viewerId);
+      return;
+    }
+
+    this.liveWaitingViewers.delete(viewerId);
+    await this.createLiveHostOffer(viewerId, sessionId);
+  }
+
+  public sendOfferToViewer(viewerId: string) {
+    if (this.liveMode !== 'host' || !viewerId || viewerId === this.liveUserId) return;
+    const existing = this.liveHostPeers.get(viewerId);
+    if (existing && (existing.connectionState === 'connected' || existing.connectionState === 'connecting')) {
+      return;
+    }
+    void this.handleViewerReadyOnHost(viewerId, makeSessionId('host_push'));
+  }
+
+  public updateLiveHostStream(newStream: MediaStream | null) {
+    if (this.liveMode !== 'host') return;
+    this.liveLocalStream = newStream;
+
+    if (!this.hasLiveMediaTracks(newStream)) {
+      return;
+    }
+
+    const newVideoTrack = newStream?.getVideoTracks().find((t) => t.readyState === 'live') || null;
+    const newAudioTrack = newStream?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+
+    // 1. Update or renegotiate existing viewer peers
+    this.liveHostPeers.forEach((pc, viewerId) => {
+      const transceivers = pc.getTransceivers();
+      const videoSender =
+        pc.getSenders().find((s) => s.track?.kind === 'video') ||
+        transceivers.find((t) => t.receiver.track?.kind === 'video')?.sender;
+      const audioSender =
+        pc.getSenders().find((s) => s.track?.kind === 'audio') ||
+        transceivers.find((t) => t.receiver.track?.kind === 'audio')?.sender;
+
+      let needsRenegotiate = false;
+
+      if (newVideoTrack) {
+        if (videoSender) {
+          videoSender.replaceTrack(newVideoTrack).catch(() => {
+            void this.createLiveHostOffer(viewerId, makeSessionId('reneg'));
+          });
+        } else {
+          needsRenegotiate = true;
+        }
+      }
+
+      if (newAudioTrack) {
+        if (audioSender) {
+          audioSender.replaceTrack(newAudioTrack).catch(() => {
+            void this.createLiveHostOffer(viewerId, makeSessionId('reneg'));
+          });
+        } else {
+          needsRenegotiate = true;
+        }
+      }
+
+      if (needsRenegotiate || (!videoSender && !audioSender)) {
+        void this.createLiveHostOffer(viewerId, makeSessionId('reneg'));
+      }
+    });
+
+    // 2. Immediately push real offers to any viewers who arrived while camera/mic was still warming up
+    if (this.liveWaitingViewers.size > 0) {
+      const queued = Array.from(this.liveWaitingViewers);
+      this.liveWaitingViewers.clear();
+      queued.forEach((viewerId) => {
+        void this.createLiveHostOffer(viewerId, makeSessionId('ready_push'));
+      });
+    }
+
+    if (this.liveStreamId && this.liveUserId) {
+      liveAndRoomService.sendSignal({
+        signalType: 'webrtc:host_ready',
+        fromUserId: this.liveUserId,
+        streamId: this.liveStreamId,
+        payload: { hasStream: true },
+      });
+    }
+  }
+
+  private scheduleHostIceFlush(viewerId: string, offerSessionId: string) {
+    if (this.liveHostIceFlushTimers.has(viewerId)) return;
+    const timer = setTimeout(() => {
+      this.liveHostIceFlushTimers.delete(viewerId);
+      if (this.liveMode !== 'host' || !this.liveStreamId) return;
+      if (this.liveHostOfferedSessions.get(viewerId) !== offerSessionId) return;
+      const batch = this.liveHostOutboundIce.get(viewerId);
+      if (!batch || batch.length === 0) return;
+      void writeFirestoreLiveHostSignal(this.liveStreamId, viewerId, {
+        rtcOfferSessionId: offerSessionId,
+        rtcHostIce: batch.slice(0, 32),
+      });
+    }, 260);
+    this.liveHostIceFlushTimers.set(viewerId, timer);
+  }
+
+  private async createLiveHostOffer(viewerId: string, offerSessionId: string) {
+    if (!this.liveStreamId || !this.liveUserId || !this.hasLiveMediaTracks(this.liveLocalStream)) {
+      this.liveWaitingViewers.add(viewerId);
+      return;
+    }
+
+    this.closeLiveHostPeer(viewerId);
+    this.liveHostOfferedSessions.set(viewerId, offerSessionId);
+    this.liveHostAnsweredSessions.delete(viewerId);
+    this.liveHostOutboundIce.set(viewerId, []);
+    this.liveHostSeenViewerIce.set(viewerId, new Set());
+
+    const pc = new RTCPeerConnection(this.getRtcConfig());
+    this.liveHostPeers.set(viewerId, pc);
+    this.liveHostPendingIce.set(viewerId, []);
+
+    const stream = this.liveLocalStream!;
+    stream.getTracks().forEach((track) => {
+      if (track.readyState === 'live') {
+        pc.addTrack(track, stream);
+      }
+    });
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && this.liveStreamId && this.liveUserId) {
+        const candJson = ev.candidate.toJSON();
+        // Send immediately over WebSocket
+        liveAndRoomService.sendSignal({
+          signalType: 'webrtc:ice',
+          fromUserId: this.liveUserId,
+          targetUserId: viewerId,
+          streamId: this.liveStreamId,
+          payload: { candidate: candJson, sessionId: offerSessionId },
+        });
+        // Also batch into Firestore viewer doc for guaranteed delivery if WS is down
+        const out = this.liveHostOutboundIce.get(viewerId) || [];
+        out.push(candJson);
+        this.liveHostOutboundIce.set(viewerId, out);
+        this.scheduleHostIceFlush(viewerId, offerSessionId);
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.closeLiveHostPeer(viewerId);
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const localSdp: RTCSessionDescriptionInit = {
+        type: pc.localDescription?.type || offer.type,
+        sdp: pc.localDescription?.sdp || offer.sdp,
+      };
+
+      // Transport 1: WebSocket
+      liveAndRoomService.sendSignal({
+        signalType: 'webrtc:offer',
+        fromUserId: this.liveUserId,
+        targetUserId: viewerId,
+        streamId: this.liveStreamId,
+        payload: { sdp: localSdp, sessionId: offerSessionId },
+      });
+
+      // Transport 2: Cloud Firestore failover
+      void writeFirestoreLiveHostSignal(this.liveStreamId, viewerId, {
+        rtcOffer: localSdp,
+        rtcOfferSessionId: offerSessionId,
+        rtcHostIce: [],
+        rtcHostCameraOn: stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled),
+      });
+    } catch (err) {
+      console.warn('[WebRTC Live Host] Offer creation error:', err);
+      this.closeLiveHostPeer(viewerId);
+    }
+  }
+
+  private async handleLiveHostAnswer(
+    viewerId: string,
+    sdp: RTCSessionDescriptionInit,
+    sessionKey?: string
+  ) {
+    const pc = this.liveHostPeers.get(viewerId);
+    if (!pc) return;
+    const expectedSession = this.liveHostOfferedSessions.get(viewerId);
+    if (sessionKey && expectedSession && sessionKey !== expectedSession) {
+      return;
+    }
+    try {
+      if (pc.signalingState === 'have-local-offer') {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        if (sessionKey) {
+          this.liveHostAnsweredSessions.set(viewerId, sessionKey);
+        }
+        const queued = this.liveHostPendingIce.get(viewerId) || [];
+        this.liveHostPendingIce.set(viewerId, []);
+        for (const cand of queued) {
+          await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
+      }
+    } catch (err) {
+      console.warn('[WebRTC Live Host] Answer error:', err);
+    }
+  }
+
+  private async handleLiveHostIce(viewerId: string, candidate: RTCIceCandidateInit) {
+    const pc = this.liveHostPeers.get(viewerId);
+    if (!pc || !candidate?.candidate) return;
+
+    const seen = this.liveHostSeenViewerIce.get(viewerId) || new Set<string>();
+    const key = iceKey(candidate);
+    if (seen.has(key)) return;
+    seen.add(key);
+    this.liveHostSeenViewerIce.set(viewerId, seen);
+
+    if (pc.remoteDescription && pc.remoteDescription.type) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+    } else {
+      const list = this.liveHostPendingIce.get(viewerId) || [];
+      list.push(candidate);
+      this.liveHostPendingIce.set(viewerId, list);
+    }
+  }
+
+  private closeLiveHostPeer(viewerId: string) {
+    const timer = this.liveHostIceFlushTimers.get(viewerId);
+    if (timer) {
+      clearTimeout(timer);
+      this.liveHostIceFlushTimers.delete(viewerId);
+    }
+    const pc = this.liveHostPeers.get(viewerId);
+    if (pc) {
+      try {
+        pc.onicecandidate = null;
+        pc.onconnectionstatechange = null;
+        pc.close();
+      } catch {
+        // ignore
+      }
+      this.liveHostPeers.delete(viewerId);
+    }
+    this.liveHostPendingIce.delete(viewerId);
+    this.liveHostOutboundIce.delete(viewerId);
+    this.liveHostSeenViewerIce.delete(viewerId);
+  }
+
+  // ============================================================================
+  // 2. LIVE STREAMING: VIEWER SUBSCRIBER (over WS + Firestore Failover)
+  // ============================================================================
+
+  public startLiveViewer(
+    streamId: string,
+    viewerUserId: string,
+    hostUserId: string,
+    callbacks: LiveViewerCallbacks,
+    viewerUser?: UserProfile
+  ) {
+    this.stopLive();
+    if (typeof RTCPeerConnection === 'undefined') {
+      callbacks.onStatusChange?.('failed');
+      return;
+    }
+
+    void this.refreshIceServers();
+
+    this.liveMode = 'viewer';
+    this.liveStreamId = streamId;
+    this.liveUserId = viewerUserId;
+    this.liveHostUserId = hostUserId;
+    this.liveViewerUser = viewerUser || null;
+    this.liveViewerCallbacks = callbacks;
+    this.liveViewerRetryCount = 0;
+    this.liveViewerSessionId = makeSessionId('vw');
+    this.liveViewerHandledOfferSession = '';
+    this.liveStartedAt = Date.now();
+    this.liveViewerLastOfferAt = 0;
+
+    callbacks.onStatusChange?.('connecting');
+
+    // 1. WebSocket signaling listener
+    this.liveUnsubscribeWs = liveAndRoomService.addEventListener((event, payload) => {
+      if (this.liveMode !== 'viewer' || !payload || payload.streamId !== this.liveStreamId) return;
+      const fromUserId = String(payload.fromUserId || '');
+      if (!fromUserId || fromUserId === this.liveUserId) return;
+
+      if (event === 'webrtc:host_ready') {
+        const isConnected = Boolean(
+          this.liveViewerPc &&
+            (this.liveViewerPc.connectionState === 'connected' ||
+              this.liveViewerPc.iceConnectionState === 'connected' ||
+              this.liveViewerPc.iceConnectionState === 'completed')
+        );
+        if (!isConnected) {
+          this.requestOfferFromHost();
+        }
+      } else if (event === 'webrtc:offer' && payload.sdp) {
+        const offerSession = String(payload.sessionId || `ws_${Date.now()}`);
+        void this.handleLiveViewerOffer(fromUserId, payload.sdp, offerSession);
+      } else if (event === 'webrtc:ice' && payload.candidate) {
+        void this.handleLiveViewerIce(payload.candidate);
+      }
+    });
+
+    // 2. Cloud Firestore failover listener on live_streams/{streamId}/viewers/{viewerUserId}
+    this.liveUnsubscribeFs = subscribeFirestoreLiveViewerDoc(streamId, viewerUserId, (vDoc) => {
+      if (this.liveMode !== 'viewer' || this.liveStreamId !== streamId || !vDoc) return;
+
+      // Ignore stale pre-session offers left over from a previous viewing session
+      if (vDoc.rtcHostUpdatedAt && vDoc.rtcHostUpdatedAt < this.liveStartedAt - 15000) {
+        return;
+      }
+
+      const offerSession = vDoc.rtcOfferSessionId || '';
+      if (
+        vDoc.rtcOffer &&
+        vDoc.rtcOffer.sdp &&
+        offerSession &&
+        offerSession !== this.liveViewerHandledOfferSession
+      ) {
+        void this.handleLiveViewerOffer(hostUserId, vDoc.rtcOffer, offerSession);
+      }
+
+      if (Array.isArray(vDoc.rtcHostIce) && vDoc.rtcHostIce.length > 0) {
+        for (const cand of vDoc.rtcHostIce) {
+          void this.handleLiveViewerIce(cand);
+        }
+      }
+    });
+
+    this.requestOfferFromHost();
+
+    // Gentle recovery timer: NEVER kills an actively connecting ICE/TURN handshake!
+    this.liveViewerRetryTimer = setInterval(() => {
+      if (this.liveMode !== 'viewer') {
+        this.clearLiveViewerRetry();
+        return;
+      }
+      const pc = this.liveViewerPc;
+      if (
+        pc &&
+        (pc.connectionState === 'connected' ||
+          pc.iceConnectionState === 'connected' ||
+          pc.iceConnectionState === 'completed')
+      ) {
+        this.clearLiveViewerRetry();
+        return;
+      }
+      // If we recently received an offer and ICE is actively checking/connecting, give mobile TURN up to 10s!
+      if (
+        pc &&
+        (pc.connectionState === 'connecting' || pc.iceConnectionState === 'checking') &&
+        Date.now() - this.liveViewerLastOfferAt < 10000
+      ) {
+        return;
+      }
+      this.liveViewerRetryCount += 1;
+      if (this.liveViewerRetryCount > 10) {
+        this.clearLiveViewerRetry();
+        return;
+      }
+      this.requestOfferFromHost();
+    }, 5000);
+  }
+
+  public requestOfferFromHost() {
+    if (this.liveMode !== 'viewer' || !this.liveStreamId || !this.liveUserId) return;
+    // Generate a fresh sessionId so Host's Firestore onSnapshot triggers even on manual Reconnect
+    this.liveViewerSessionId = makeSessionId('vw');
+    this.liveViewerHandledOfferSession = '';
+    this.liveViewerLastOfferAt = 0;
+
+    // Transport 1: WebSocket
+    liveAndRoomService.sendSignal({
+      signalType: 'webrtc:viewer_ready',
+      fromUserId: this.liveUserId,
+      targetUserId: this.liveHostUserId || undefined,
+      streamId: this.liveStreamId,
+      payload: { ready: true, sessionId: this.liveViewerSessionId },
+    });
+
+    // Transport 2: Cloud Firestore failover
+    void writeFirestoreLiveViewerSignal(this.liveStreamId, this.liveViewerUser, {
+      rtcSessionId: this.liveViewerSessionId,
+      rtcReadyAt: Date.now(),
+      rtcAnswer: null,
+      rtcAnswerSessionId: '',
+      rtcViewerIce: [],
+    });
+  }
+
+  private scheduleViewerIceFlush(answerSessionId: string) {
+    if (this.liveViewerIceFlushTimer) return;
+    this.liveViewerIceFlushTimer = setTimeout(() => {
+      this.liveViewerIceFlushTimer = null;
+      if (this.liveMode !== 'viewer' || !this.liveStreamId) return;
+      if (this.liveViewerOutboundIce.length === 0) return;
+      void writeFirestoreLiveViewerSignal(this.liveStreamId, this.liveViewerUser, {
+        rtcAnswerSessionId: answerSessionId,
+        rtcViewerIce: this.liveViewerOutboundIce.slice(0, 32),
+      });
+    }, 260);
+  }
+
+  private async handleLiveViewerOffer(
+    hostId: string,
+    sdp: RTCSessionDescriptionInit,
+    offerSessionId: string
+  ) {
+    if (!this.liveStreamId || !this.liveUserId) return;
+    if (offerSessionId && this.liveViewerHandledOfferSession === offerSessionId) return;
+    this.liveViewerHandledOfferSession = offerSessionId;
+    this.liveViewerLastOfferAt = Date.now();
+
+    if (this.liveViewerIceFlushTimer) {
+      clearTimeout(this.liveViewerIceFlushTimer);
+      this.liveViewerIceFlushTimer = null;
+    }
+    if (this.liveViewerPc) {
+      try {
+        this.liveViewerPc.onicecandidate = null;
+        this.liveViewerPc.ontrack = null;
+        this.liveViewerPc.onconnectionstatechange = null;
+        this.liveViewerPc.oniceconnectionstatechange = null;
+        this.liveViewerPc.close();
+      } catch {
+        // ignore
+      }
+      this.liveViewerPc = null;
+    }
+
+    const pc = new RTCPeerConnection(this.getRtcConfig());
+    this.liveViewerPc = pc;
+    this.liveViewerPendingIce = [];
+    this.liveViewerSeenHostIce = new Set();
+    this.liveViewerOutboundIce = [];
+    const remoteStream = new MediaStream();
+    this.liveViewerRemoteStream = remoteStream;
+
+    const emitRemoteSnapshot = () => {
+      pc.getReceivers().forEach((r) => {
+        if (r.track && r.track.readyState === 'live' && !remoteStream.getTracks().some((t) => t.id === r.track.id)) {
+          remoteStream.addTrack(r.track);
+        }
+      });
+      if (remoteStream.getTracks().some((t) => t.readyState === 'live')) {
+        const snapshotStream = new MediaStream(remoteStream.getTracks());
+        this.liveViewerCallbacks?.onRemoteStream(snapshotStream);
+        this.liveViewerCallbacks?.onStatusChange?.('connected');
+        this.clearLiveViewerRetry();
+      }
+    };
+
+    pc.ontrack = (ev) => {
+      if (ev.track && ev.track.readyState !== 'ended') {
+        const alreadyHas = remoteStream.getTracks().some((t) => t.id === ev.track.id);
+        if (!alreadyHas) {
+          remoteStream.addTrack(ev.track);
+        }
+      }
+      if (ev.streams && ev.streams[0]) {
+        ev.streams[0].getTracks().forEach((t) => {
+          if (t.readyState !== 'ended' && !remoteStream.getTracks().some((x) => x.id === t.id)) {
+            remoteStream.addTrack(t);
+          }
+        });
+      }
+      emitRemoteSnapshot();
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && this.liveStreamId && this.liveUserId) {
+        const candJson = ev.candidate.toJSON();
+        liveAndRoomService.sendSignal({
+          signalType: 'webrtc:ice',
+          fromUserId: this.liveUserId,
+          targetUserId: hostId,
+          streamId: this.liveStreamId,
+          payload: { candidate: candJson, sessionId: offerSessionId },
+        });
+        this.liveViewerOutboundIce.push(candJson);
+        this.scheduleViewerIceFlush(offerSessionId);
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        emitRemoteSnapshot();
+      } else if (iceState === 'failed') {
+        this.liveViewerCallbacks?.onStatusChange?.('failed');
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      const state = pc.connectionState;
+      if (state === 'connected') {
+        emitRemoteSnapshot();
+      } else if (state === 'connecting') {
+        this.liveViewerCallbacks?.onStatusChange?.('connecting');
+      } else if (state === 'disconnected') {
+        this.liveViewerCallbacks?.onStatusChange?.('reconnecting');
+      } else if (state === 'failed') {
+        this.liveViewerCallbacks?.onStatusChange?.('failed');
+      }
+    };
+
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      for (const cand of this.liveViewerPendingIce) {
+        await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      }
+      this.liveViewerPendingIce = [];
+
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      const localAnswer: RTCSessionDescriptionInit = {
+        type: pc.localDescription?.type || answer.type,
+        sdp: pc.localDescription?.sdp || answer.sdp,
+      };
+
+      // Transport 1: WebSocket
+      liveAndRoomService.sendSignal({
+        signalType: 'webrtc:answer',
+        fromUserId: this.liveUserId,
+        targetUserId: hostId,
+        streamId: this.liveStreamId,
+        payload: { sdp: localAnswer, sessionId: offerSessionId },
+      });
+
+      // Transport 2: Cloud Firestore failover
+      void writeFirestoreLiveViewerSignal(this.liveStreamId, this.liveViewerUser, {
+        rtcAnswer: localAnswer,
+        rtcAnswerSessionId: offerSessionId,
+      });
+    } catch (err) {
+      console.warn('[WebRTC Live Viewer] Answer error:', err);
+      this.liveViewerCallbacks?.onStatusChange?.('failed');
+    }
+  }
+
+  private async handleLiveViewerIce(candidate: RTCIceCandidateInit) {
+    if (!candidate?.candidate) return;
+    const key = iceKey(candidate);
+    if (this.liveViewerSeenHostIce.has(key)) return;
+    this.liveViewerSeenHostIce.add(key);
+
+    if (this.liveViewerPc && this.liveViewerPc.remoteDescription?.type) {
+      await this.liveViewerPc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+    } else {
+      this.liveViewerPendingIce.push(candidate);
+    }
+  }
+
+  private clearLiveViewerRetry() {
+    if (this.liveViewerRetryTimer) {
+      clearInterval(this.liveViewerRetryTimer);
+      this.liveViewerRetryTimer = null;
+    }
+  }
+
+  public stopLive() {
+    this.clearLiveViewerRetry();
+    if (this.liveViewerIceFlushTimer) {
+      clearTimeout(this.liveViewerIceFlushTimer);
+      this.liveViewerIceFlushTimer = null;
+    }
+    this.liveHostIceFlushTimers.forEach((t) => clearTimeout(t));
+    this.liveHostIceFlushTimers.clear();
+
+    if (this.liveUnsubscribeWs) {
+      this.liveUnsubscribeWs();
+      this.liveUnsubscribeWs = null;
+    }
+    if (this.liveUnsubscribeFs) {
+      this.liveUnsubscribeFs();
+      this.liveUnsubscribeFs = null;
+    }
+    if (this.liveStreamId && this.liveUserId) {
+      liveAndRoomService.sendSignal({
+        signalType: 'webrtc:peer_left',
+        fromUserId: this.liveUserId,
+        streamId: this.liveStreamId,
+      });
+    }
+    this.liveHostPeers.forEach((pc) => {
+      try {
+        pc.onicecandidate = null;
+        pc.onconnectionstatechange = null;
+        pc.close();
+      } catch {
+        // ignore
+      }
+    });
+    this.liveHostPeers.clear();
+    this.liveHostPendingIce.clear();
+    this.liveHostOutboundIce.clear();
+    this.liveHostSeenViewerIce.clear();
+    this.liveHostOfferedSessions.clear();
+    this.liveHostAnsweredSessions.clear();
+    this.liveWaitingViewers.clear();
+
+    if (this.liveViewerPc) {
+      try {
+        this.liveViewerPc.onicecandidate = null;
+        this.liveViewerPc.ontrack = null;
+        this.liveViewerPc.onconnectionstatechange = null;
+        this.liveViewerPc.close();
+      } catch {
+        // ignore
+      }
+      this.liveViewerPc = null;
+    }
+    this.liveViewerPendingIce = [];
+    this.liveViewerSeenHostIce.clear();
+    this.liveViewerOutboundIce = [];
+    this.liveViewerRemoteStream = null;
+    this.liveViewerCallbacks = null;
+    this.liveViewerUser = null;
+    this.liveLocalStream = null;
+    this.liveMode = 'idle';
+    this.liveStreamId = null;
+    this.liveUserId = null;
+    this.liveHostUserId = null;
+    this.liveViewerSessionId = '';
+    this.liveViewerHandledOfferSession = '';
+  }
+
+}
+
+export const webrtcMediaService = new WebRtcMediaService();

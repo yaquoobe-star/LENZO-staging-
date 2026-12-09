@@ -1,0 +1,111 @@
+import groovy.json.JsonSlurper
+
+apply plugin: 'com.android.application'
+
+def releaseVersionFile = file('../../release-version.json')
+if (!releaseVersionFile.exists()) {
+    throw new GradleException("Missing centralized release-version.json at ${releaseVersionFile.absolutePath}")
+}
+def releaseVersionCfg = new JsonSlurper().parseText(releaseVersionFile.getText('UTF-8'))
+def resolvedVersionCode = (releaseVersionCfg.versionCode as Integer)
+def resolvedVersionName = (releaseVersionCfg.versionName as String)?.trim()
+if (resolvedVersionCode == null || resolvedVersionCode <= 0 || !resolvedVersionName) {
+    throw new GradleException("Invalid versionCode or versionName in release-version.json: code=${resolvedVersionCode}, name=${resolvedVersionName}")
+}
+
+android {
+    namespace = "com.lenzoparty.app"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.lenzoparty.app"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~:!*aistudio*'
+        }
+    }
+    def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH") ?: project.findProperty("ANDROID_KEYSTORE_PATH")
+    def keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: project.findProperty("ANDROID_KEYSTORE_PASSWORD")
+    def keyAliasName = System.getenv("ANDROID_KEY_ALIAS") ?: project.findProperty("ANDROID_KEY_ALIAS")
+    def keyPass = System.getenv("ANDROID_KEY_PASSWORD") ?: project.findProperty("ANDROID_KEY_PASSWORD")
+    def isReleaseTaskRequested = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
+
+    signingConfigs {
+        release {
+            if (keystorePath && file(keystorePath).exists() && keystorePassword && keyAliasName && keyPass) {
+                storeFile file(keystorePath)
+                storePassword keystorePassword
+                keyAlias keyAliasName
+                keyPassword keyPass
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = true
+            } else if (isReleaseTaskRequested) {
+                throw new GradleException("Production release signing requires ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD.")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    implementation platform('com.google.firebase:firebase-bom:33.7.0')
+    implementation 'com.google.firebase:firebase-auth'
+    implementation 'com.google.firebase:firebase-firestore'
+    implementation 'com.google.firebase:firebase-storage'
+    implementation 'com.google.firebase:firebase-messaging'
+    implementation 'com.google.android.gms:play-services-auth:21.3.0'
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+def servicesJSON = file('google-services.json')
+def isReleaseBuildRequested = gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }
+if (servicesJSON.exists() && servicesJSON.text?.trim()) {
+    def gsParsed = new JsonSlurper().parseText(servicesJSON.getText('UTF-8'))
+    def matchingClients = (gsParsed?.client ?: []).findAll { c ->
+        c?.client_info?.android_client_info?.package_name == 'com.lenzoparty.app'
+    }
+    def hasWebOAuthClient = matchingClients.any { c ->
+        (c?.oauth_client ?: []).any { o -> (o?.client_type as Integer) == 3 }
+    }
+    if (isReleaseBuildRequested && (matchingClients.isEmpty() || !hasWebOAuthClient)) {
+        throw new GradleException("android/app/google-services.json is missing package com.lenzoparty.app or Web OAuth client (client_type: 3) required for Google Sign-In.")
+    }
+    apply plugin: 'com.google.gms.google-services'
+} else if (isReleaseBuildRequested) {
+    throw new GradleException("android/app/google-services.json is required for release builds so default_web_client_id is generated for Google Sign-In.")
+} else {
+    logger.info("google-services.json not found, google-services plugin not applied for non-release build.")
+}
