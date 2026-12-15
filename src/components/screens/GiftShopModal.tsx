@@ -21,10 +21,10 @@ import {
   subscribeGiftCategories,
 } from '../../services/superAdminService';
 import {
-  getCachedGiftThumbnailUrl,
   preloadAllGiftAssets,
   preloadGiftVideo,
 } from '../../utils/giftMediaCache';
+import { getCachedGiftThumbnailUrl } from '../../services/giftCacheService';
 import {
   INSUFFICIENT_COINS_COMBO_STOPPED_MESSAGE,
   calculateComboPurchasePlan,

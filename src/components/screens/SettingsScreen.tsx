@@ -46,8 +46,8 @@ import {
 import {
   clearInstalledGiftCache,
   getInstalledGiftCacheStats,
-  preloadAllGiftAssets,
-} from '../../utils/giftMediaCache';
+  installAllGiftsToDeviceCache,
+} from '../../services/giftCacheService';
 import { Capacitor } from '@capacitor/core';
 import {
   PushPermissionState,
@@ -255,7 +255,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     const res = await clearInstalledGiftCache();
     setCacheSize('0.0 MB');
     showToast(`App cache cleared! ${res.formattedFreed} freed. Gifts will re-cache smoothly in background.`);
-    preloadAllGiftAssets(undefined, { delayMs: 2500 });
+    installAllGiftsToDeviceCache(undefined, { delayMs: 2500 });
   };
 
   const handleToggleGhostMode = async () => {
